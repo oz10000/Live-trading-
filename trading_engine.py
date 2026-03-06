@@ -40,7 +40,7 @@ SL_PCT = 0.003                    # 0.3% stop loss fijo
 TP_PCT = 0.005                    # 0.5% take profit fijo
 
 # Exchanges en orden de preferencia (los primeros tienen prioridad)
-EXCHANGE_NAMES = ['kucoin', 'bybit', 'binance', 'kraken']  # CoinGecko solo para ticker
+EXCHANGE_NAMES = ['kucoin', 'bybit', 'binance', 'kraken']
 EXCHANGES = []
 for name in EXCHANGE_NAMES:
     try:
@@ -50,13 +50,18 @@ for name in EXCHANGE_NAMES:
             'timeout': 15000,
         })
         EXCHANGES.append(exch)
-    except AttributeError:
-        print(f"⚠️ Exchange {name} no soportado por ccxt")
+    except (AttributeError, Exception) as e:
+        print(f"⚠️ No se pudo inicializar exchange {name}: {e}")
 
-COINGECKO = ccxt.coingecko({
-    'enableRateLimit': True,
-    'timeout': 15000,
-})
+# CoinGecko es opcional para tickers, si no está disponible se omite
+try:
+    COINGECKO = ccxt.coingecko({
+        'enableRateLimit': True,
+        'timeout': 15000,
+    })
+except AttributeError:
+    COINGECKO = None
+    print("⚠️ CoinGecko no disponible, se usará solo los exchanges principales para precios.")
 
 CACHE_TTL = 30                     # segundos
 LOOP_INTERVAL = 60                  # segundos
@@ -66,7 +71,6 @@ LOOP_INTERVAL = 60                  # segundos
 # -------------------------------------------------------------------
 def REC_MO(df_3m: pd.DataFrame) -> float:
     """Retorna score entre -1 y 1 (positivo = largos, negativo = cortos)"""
-    # Placeholder mejorado: RSI normalizado
     if len(df_3m) < 14:
         return 0.0
     close = df_3m['close'].values
@@ -81,25 +85,21 @@ def REC_MO(df_3m: pd.DataFrame) -> float:
 
 def BP_Delta_Edge(df_3m: pd.DataFrame) -> float:
     """Retorna fuerza de la señal (0..1)"""
-    # Placeholder: pendiente de EMA normalizada
     if len(df_3m) < 20:
         return 0.0
     close = df_3m['close'].values
     ema = pd.Series(close).ewm(span=20).mean().values
     slope = (ema[-1] - ema[-5]) / ema[-5] if len(ema) >= 5 else 0
-    return min(abs(slope) * 10, 1.0)   # normalizado a [0,1]
+    return min(abs(slope) * 10, 1.0)
 
 def Scalp_Detector(df_3m: pd.DataFrame) -> bool:
-    """True si detecta oportunidad de scalping"""
-    # Placeholder: volumen y spread
     return True
 
 def Scalp_Validator(df_3m: pd.DataFrame) -> bool:
-    """True si valida la señal de scalp"""
     return True
 
 # -------------------------------------------------------------------
-# TRAILING STOP AVANZADO (modificado para usar stop fijo)
+# TRAILING STOP AVANZADO
 # -------------------------------------------------------------------
 class Direction(Enum):
     LONG = 1
@@ -113,15 +113,15 @@ class Trade:
     entry_time: datetime
     entry_price: float
     size: float
-    stop_loss: float           # precio de stop fijo inicial (se actualiza con trailing)
-    risk_points: float          # distancia en precio desde entrada hasta stop inicial
+    stop_loss: float
+    risk_points: float
 
     highest_price: float = field(init=False)
     lowest_price: float = field(init=False)
     trailing_active: bool = False
     exit_time: Optional[datetime] = None
     exit_price: Optional[float] = None
-    take_profit: Optional[float] = None   # precio de take profit fijo
+    take_profit: Optional[float] = None
 
     def __post_init__(self):
         self.highest_price = self.entry_price
@@ -181,7 +181,6 @@ class ValidatedTrailingEngine:
         self.cash = self.initial_capital
         self.risk_per_trade = config["risk_per_trade"]
         self.max_total_risk = config.get("max_total_risk", 0.05)
-        # Parámetros para trailing (basado en ATR)
         self.trailing_mult = config["trailing_distance_mult"]
         self.trailing_activation_R = config.get("trailing_activation_R", 1.0)
 
@@ -189,17 +188,13 @@ class ValidatedTrailingEngine:
         self.closed_trades: List[Trade] = []
         self.next_id = 0
         self.equity_curve = []
-        self._logged_ids = set()          # para evitar duplicados en log
+        self._logged_ids = set()
 
     def _total_open_risk(self) -> float:
         return sum(t.risk_amount for t in self.open_trades)
 
     def open_trade(self, symbol: str, timestamp: datetime, entry_price: float,
                    direction: Direction) -> Optional[int]:
-        """
-        Abre un trade con stop loss fijo (porcentaje SL_PCT) y take profit fijo (TP_PCT).
-        """
-        # Calcular stop loss basado en porcentaje fijo
         if direction == Direction.LONG:
             stop_loss = entry_price * (1 - SL_PCT)
         else:
@@ -231,9 +226,6 @@ class ValidatedTrailingEngine:
 
     def update_bar(self, symbol: str, timestamp: datetime, high: float, low: float,
                    close: float, atr: float):
-        """
-        Actualiza trailing stop y verifica si se alcanza take profit o stop loss.
-        """
         to_close = []
         for trade in self.open_trades:
             if trade.symbol != symbol:
@@ -251,26 +243,22 @@ class ValidatedTrailingEngine:
                     to_close.append(trade)
                     continue
 
-            # Actualizar máximo/mínimo
             if trade.direction == Direction.LONG:
                 trade.highest_price = max(trade.highest_price, high)
 
-                # Activar trailing si se alcanza 1R
                 if not trade.trailing_active:
                     if high >= trade.entry_price + self.trailing_activation_R * trade.risk_points:
                         trade.trailing_active = True
 
-                # Si trailing activo, mover stop hacia arriba
                 if trade.trailing_active:
                     new_stop = trade.highest_price - self.trailing_mult * atr
                     trade.stop_loss = max(trade.stop_loss, new_stop)
 
-                # Comprobar si se pierde el stop
                 if low <= trade.stop_loss:
                     self._close_trade(trade, timestamp, trade.stop_loss)
                     to_close.append(trade)
 
-            else:  # SHORT
+            else:
                 trade.lowest_price = min(trade.lowest_price, low)
 
                 if not trade.trailing_active:
@@ -285,11 +273,9 @@ class ValidatedTrailingEngine:
                     self._close_trade(trade, timestamp, trade.stop_loss)
                     to_close.append(trade)
 
-        # Eliminar trades cerrados de la lista de abiertos
         for t in to_close:
             self.open_trades.remove(t)
 
-        # Equity curve (marcar a mercado)
         unrealized = 0.0
         for t in self.open_trades:
             if t.direction == Direction.LONG:
@@ -300,7 +286,6 @@ class ValidatedTrailingEngine:
         self.equity_curve.append((timestamp, equity))
 
     def _close_trade(self, trade: Trade, timestamp: datetime, exit_price: float):
-        """Cierra un trade y actualiza caja."""
         if trade.direction == Direction.LONG:
             pnl = (exit_price - trade.entry_price) * trade.size
         else:
@@ -345,10 +330,9 @@ class ValidatedTrailingEngine:
 # -------------------------------------------------------------------
 # GESTIÓN DE DATOS CON CACHÉ Y FALLBACK
 # -------------------------------------------------------------------
-_ohlcv_cache = {}   # clave: (exchange_id, symbol, timeframe) -> (timestamp, df)
+_ohlcv_cache = {}
 
 def fetch_ohlcv_with_cache(symbol: str, timeframe: str, limit: int = 200) -> Optional[pd.DataFrame]:
-    """Obtiene velas de cualquier exchange disponible, con caché y fallback."""
     symbol_usdt = f"{symbol}/USDT"
     now = datetime.now()
 
@@ -360,7 +344,6 @@ def fetch_ohlcv_with_cache(symbol: str, timeframe: str, limit: int = 200) -> Opt
                 return df
 
         try:
-            # Los mercados ya están cargados al inicio, pero por si acaso
             if not exchange.markets:
                 exchange.load_markets()
             ohlcv = None
@@ -376,37 +359,38 @@ def fetch_ohlcv_with_cache(symbol: str, timeframe: str, limit: int = 200) -> Opt
                 _ohlcv_cache[cache_key] = (now, df)
                 return df
         except Exception as e:
-            # print(f"Debug: {exchange.id} error: {e}")  # descomentar si se necesita depurar
             continue
     return None
 
 def get_current_price(symbol: str) -> Optional[float]:
-    """Obtiene precio actual de cualquier exchange (incluyendo CoinGecko)."""
     symbol_usdt = f"{symbol}/USDT"
-    for exchange in EXCHANGES + [COINGECKO]:
+    # Primero intentar con exchanges principales
+    for exchange in EXCHANGES:
         try:
-            if exchange.id == 'coingecko':
-                ticker = exchange.fetch_ticker(f"{symbol}/usd")
+            if not exchange.markets:
+                exchange.load_markets()
+            if symbol_usdt in exchange.markets:
+                ticker = exchange.fetch_ticker(symbol_usdt)
                 return ticker['last']
-            else:
-                if not exchange.markets:
-                    exchange.load_markets()
-                if symbol_usdt in exchange.markets:
-                    ticker = exchange.fetch_ticker(symbol_usdt)
-                    return ticker['last']
-                alt = f"{symbol}USDT"
-                if alt in exchange.markets:
-                    ticker = exchange.fetch_ticker(alt)
-                    return ticker['last']
+            alt = f"{symbol}USDT"
+            if alt in exchange.markets:
+                ticker = exchange.fetch_ticker(alt)
+                return ticker['last']
         except:
             continue
+    # Si no, intentar con CoinGecko si está disponible
+    if COINGECKO is not None:
+        try:
+            ticker = COINGECKO.fetch_ticker(f"{symbol}/usd")
+            return ticker['last']
+        except:
+            pass
     return None
 
 # -------------------------------------------------------------------
 # INDICADORES
 # -------------------------------------------------------------------
 def compute_macd(df: pd.DataFrame, fast=12, slow=26, signal=9):
-    """Retorna (macd_series, signal_series, hist_series)"""
     exp1 = df['close'].ewm(span=fast, adjust=False).mean()
     exp2 = df['close'].ewm(span=slow, adjust=False).mean()
     macd = exp1 - exp2
@@ -415,7 +399,6 @@ def compute_macd(df: pd.DataFrame, fast=12, slow=26, signal=9):
     return macd, signal_line, hist
 
 def compute_atr(df: pd.DataFrame, period=14) -> float:
-    """ATR para la última vela"""
     if len(df) < period + 1:
         return np.nan
     high, low, close = df['high'], df['low'], df['close']
@@ -429,11 +412,9 @@ def volume_sma(df: pd.DataFrame, period=20) -> float:
     return df['volume'].rolling(period).mean().iloc[-1]
 
 # -------------------------------------------------------------------
-# ANÁLISIS DE SEÑAL PARA UN SÍMBOLO (paralelizable)
+# ANÁLISIS DE SEÑAL
 # -------------------------------------------------------------------
 def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
-    """Retorna dict con señal si la hay, None en caso contrario."""
-    # 1. Tendencia 4h
     df_4h = fetch_ohlcv_with_cache(symbol, TF_TREND, 100)
     if df_4h is None or len(df_4h) < 50:
         return None
@@ -441,7 +422,6 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
     trend_long = macd_4h.iloc[-1] > signal_4h.iloc[-1]
     trend_short = macd_4h.iloc[-1] < signal_4h.iloc[-1]
 
-    # 2. Confirmación 5m (cruce reciente)
     df_5m = fetch_ohlcv_with_cache(symbol, TF_CONF, 60)
     if df_5m is None or len(df_5m) < 30:
         return None
@@ -451,33 +431,28 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
     cross_up = hist_now > 0 and hist_prev <= 0
     cross_down = hist_now < 0 and hist_prev >= 0
 
-    # 3. Entrada 3m y módulos
     df_3m = fetch_ohlcv_with_cache(symbol, TF_ENTRY, 100)
     if df_3m is None or len(df_3m) < 30:
         return None
 
-    # Volumen confirmación
     vol_sma = volume_sma(df_3m)
     current_vol = df_3m['volume'].iloc[-1]
     volume_ok = current_vol > vol_sma
 
-    # Módulos externos
     recmo_score = REC_MO(df_3m)
     bp_edge = BP_Delta_Edge(df_3m)
     scalp_detected = Scalp_Detector(df_3m)
     scalp_valid = Scalp_Validator(df_3m)
 
-    # Dirección potencial
     possible_long = trend_long and cross_up and scalp_detected and scalp_valid and volume_ok
     possible_short = trend_short and cross_down and scalp_detected and scalp_valid and volume_ok
 
     if not (possible_long or possible_short):
         return None
 
-    # Calcular score (positivo para long, negativo para short)
     vol_ratio = current_vol / vol_sma if vol_sma > 0 else 1.0
-    hist_strength = abs(hist_now) / df_5m['close'].iloc[-1] * 100  # en %
-    hist_strength_norm = min(hist_strength / 2.0, 1.0)            # normalizado
+    hist_strength = abs(hist_now) / df_5m['close'].iloc[-1] * 100
+    hist_strength_norm = min(hist_strength / 2.0, 1.0)
 
     if possible_long:
         score = (bp_edge * 0.3 +
@@ -492,7 +467,6 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
                  hist_strength_norm * 0.2)
         direction = Direction.SHORT
 
-    # Penalizar si recmo_score apunta en contra
     if direction == Direction.SHORT and recmo_score > 0:
         score *= 0.5
     if direction == Direction.LONG and recmo_score < 0:
@@ -525,7 +499,6 @@ def load_state() -> Optional[ValidatedTrailingEngine]:
     return None
 
 def log_trade(trade: Trade, engine: ValidatedTrailingEngine):
-    """Escribe el trade en el log si no ha sido registrado antes."""
     if trade.id in engine._logged_ids:
         return
     with open(TRADES_LOG, 'a') as f:
@@ -535,37 +508,27 @@ def log_trade(trade: Trade, engine: ValidatedTrailingEngine):
     engine._logged_ids.add(trade.id)
 
 # -------------------------------------------------------------------
-# CONSOLA EN VIVO (formato ASCII exacto)
+# CONSOLA EN VIVO
 # -------------------------------------------------------------------
 def display_console(engine: ValidatedTrailingEngine, best_signal: Optional[Dict] = None):
-    """Muestra el estado actual en consola con el formato ASCII solicitado."""
-    # Detectar si estamos en GitHub Actions (sin terminal interactiva)
     in_github = os.getenv('GITHUB_ACTIONS') == 'true'
-
     if not in_github:
-        # Limpiar pantalla de forma portable
         print("\033[H\033[J", end="")
 
-    # Línea superior
     print("=" * 52)
     print("          LIVE TRADING SIMULATOR")
     print("=" * 52)
-
-    # Capital y número de trades activos
     print(f"\nCapital: {engine.cash:.2f} USDT")
     print(f"Trade activo: {len(engine.open_trades)}")
 
     if engine.open_trades:
-        t = engine.open_trades[0]  # Solo un trade a la vez
-        # Precio actual
+        t = engine.open_trades[0]
         price = get_current_price(t.symbol) or t.entry_price
-        # Calcular PNL
         if t.direction == Direction.LONG:
             pnl_pct = (price - t.entry_price) / t.entry_price * 100
         else:
             pnl_pct = (t.entry_price - price) / t.entry_price * 100
 
-        # Mostrar detalles del trade
         print(f"\nSYMBOL: {t.symbol}USDT")
         print(f"SIDE: {t.direction.name}")
         print("")
@@ -585,7 +548,6 @@ def display_console(engine: ValidatedTrailingEngine, best_signal: Optional[Dict]
             print(f"Mejor señal: {best_signal['symbol']} {best_signal['direction'].name} "
                   f"Score: {best_signal['score']:.2f}")
 
-    # Línea inferior
     print("=" * 52)
     print(f"Última actualización: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
@@ -593,18 +555,16 @@ def display_console(engine: ValidatedTrailingEngine, best_signal: Optional[Dict]
 # LOOP PRINCIPAL
 # -------------------------------------------------------------------
 def main_loop():
-    # Cargar o crear engine
     engine = load_state()
     if engine is None:
         engine = ValidatedTrailingEngine({
             'initial_capital': CAPITAL_INICIAL,
             'risk_per_trade': RIESGO_POR_TRADE,
             'max_total_risk': 0.05,
-            'trailing_distance_mult': 1.5,          # multiplicador de ATR para trailing
+            'trailing_distance_mult': 1.5,
             'trailing_activation_R': 1.0
         })
 
-    # Pre-cargar mercados de todos los exchanges (una sola vez)
     for exchange in EXCHANGES:
         try:
             exchange.load_markets()
@@ -614,7 +574,6 @@ def main_loop():
     while True:
         loop_start = time.time()
         try:
-            # Escaneo paralelo de todos los símbolos
             best_signal = None
             best_score = -1
 
@@ -630,7 +589,6 @@ def main_loop():
                         sym = future_to_sym[future]
                         print(f"Error analizando {sym}: {e}")
 
-            # Si no hay trade abierto y hay señal, abrir
             if len(engine.open_trades) == 0 and best_signal:
                 trade_id = engine.open_trade(
                     symbol=best_signal['symbol'],
@@ -641,12 +599,9 @@ def main_loop():
                 if trade_id is not None:
                     print(f"✅ Trade abierto: {best_signal['symbol']} {best_signal['direction'].name}")
 
-            # Actualizar trailing para cada símbolo con trade abierto
             if engine.open_trades:
-                # Obtener símbolos únicos con trades abiertos
                 symbols_with_trades = set(t.symbol for t in engine.open_trades)
                 for sym in symbols_with_trades:
-                    # Obtener datos suficientes para ATR (últimas 50 velas)
                     df = fetch_ohlcv_with_cache(sym, TF_ENTRY, 50)
                     if df is not None and len(df) > 20:
                         atr = compute_atr(df)
@@ -660,18 +615,13 @@ def main_loop():
                             atr=atr
                         )
 
-            # Loguear trades cerrados no registrados
             for trade in engine.closed_trades:
                 if trade.id not in engine._logged_ids:
                     log_trade(trade, engine)
 
-            # Mostrar consola
             display_console(engine, best_signal)
-
-            # Guardar estado
             save_state(engine)
 
-            # Calcular tiempo restante para mantener intervalo
             elapsed = time.time() - loop_start
             sleep_time = max(1, LOOP_INTERVAL - elapsed)
             time.sleep(sleep_time)
